@@ -1,0 +1,43 @@
+//------------------------------------------------------------------
+// Constraints for blinky.v
+// Board: LogicPi FPGA-G1 (GW2A-LV18PG256C8/I7)
+// Reference: 立创逻辑派FPGA_G1_IO.cst (seller-provided board constraints)
+//
+// Copyright (c) 2026 Carlos Venegas <carlos@magnitude.es>
+// X: @cavearr  github: @cavearr
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The seller's seg[0..7] ports are named seven_seg[0..7] in blinky.v.
+// Pin order and electrical properties below follow that reference.
+// Active-low A..G and DP, verified against the LogicPi example:
+// https://wiki.lckfb.com/zh-hans/fpga-ljpi/beginner/key_seg.html
+// BANK_VCCIO declares the board supply; it does not set a supply voltage.
+//------------------------------------------------------------------
+
+// T7 为系统时钟输入。分频参数 DIV 在 blinky.v 中设置，换时钟后需重新计算。
+IO_LOC  "sys_clk" T7;
+IO_PORT "sys_clk" IO_TYPE=LVCMOS33 PULL_MODE=UP BANK_VCCIO=3.3;
+
+// 单位共阳数码管，低电平点亮。seven_seg[0..6] 依次对应 A..G，[7] 为小数点。
+// IO_LOC 绑定封装引脚，IO_PORT 声明电气属性。改端口名时两处同步修改。
+IO_LOC  "seven_seg[0]" G13;
+IO_PORT "seven_seg[0]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8 BANK_VCCIO=3.3;
+IO_LOC  "seven_seg[1]" H16;
+IO_PORT "seven_seg[1]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8 BANK_VCCIO=3.3;
+IO_LOC  "seven_seg[2]" H12;
+IO_PORT "seven_seg[2]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8 BANK_VCCIO=3.3;
+IO_LOC  "seven_seg[3]" H13;
+IO_PORT "seven_seg[3]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8 BANK_VCCIO=3.3;
+IO_LOC  "seven_seg[4]" H14;
+IO_PORT "seven_seg[4]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8 BANK_VCCIO=3.3;
+IO_LOC  "seven_seg[5]" G12;
+IO_PORT "seven_seg[5]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8 BANK_VCCIO=3.3;
+IO_LOC  "seven_seg[6]" G11;
+IO_PORT "seven_seg[6]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8 BANK_VCCIO=3.3;
+IO_LOC  "seven_seg[7]" L14;
+IO_PORT "seven_seg[7]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8 BANK_VCCIO=3.3;
+
+// Preserve the nextpnr global-clock constraint used by this project.
+// Per https://github.com/YosysHQ/nextpnr/issues/1515
+CLOCK_LOC "sys_clk" BUFG;

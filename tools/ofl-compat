@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+set -eu
+here=$(dirname "$(realpath "$0")")
+suite=${OFL_SUITE:-$HOME/.apio/packages/oss-cad-suite}
+usb_status() {
+    local dev node driver ids
+    local -a pids
+    for dev in /sys/bus/usb/devices/*; do
+        [[ -r $dev/serial && $(<"$dev/serial") == 2023081413 ]] || continue
+        printf -v node '/dev/bus/usb/%03d/%03d' "$(<"$dev/busnum")" "$(<"$dev/devnum")"
+        driver=$(readlink "$dev:1.0/driver" || true)
+        driver=${driver##*/}
+        echo "[USB] $node interface A: ${driver:-unbound}" >&2
+        if [[ ! -e $node ]]; then
+            echo "[USB] Device node unavailable in this environment." >&2
+            return
+        fi
+        ids=$(fuser "$node" 2>/dev/null || true)
+        if [[ -n $ids ]]; then
+            echo "[USB] Processes with this device open (either interface):" >&2
+            read -ra pids <<< "$ids"
+            ps -o pid,ppid,etime,stat,args -p "${pids[*]}" >&2 || true
+        else
+            echo "[USB] No visible holders. Check with sudo fuser -v $node" >&2
+        fi
+        return
+    done
+    echo "[USB] Adapter 2023081413 not found." >&2
+}
+if [[ ${1:-} == --status ]]; then
+    usb_status
+    exit 0
+fi
+# Inherit the lock across detection and programming, including child processes.
+exec 9<"$here/ofl-compat"
+if ! flock -w 1 9; then
+    echo "[JTAG] Another project download is still active." >&2
+    usb_status
+    exit 1
+fi
+tmp=$(mktemp -d)
+unset OFL_IMAGE_BYTES
+export OFL_TRACE_PATH="$tmp/trace"
+trap 'rm -f "$tmp/trace" "$tmp/mpsse.so" "$tmp/expected.bin" "$tmp/readback.bin"; rmdir "$tmp"' EXIT
+cc -Wall -Wextra -O2 -shared -fPIC "$here/mpsse.c" -o "$tmp/mpsse.so" -ldl
+export OPENFPGALOADER_SOJ_DIR="$suite/share/openFPGALoader"
+export PATH="$suite/bin:$PATH"
+run_loader() {
+    local limit=$1 rc
+    shift
+    local runner
+    rm -f "$OFL_TRACE_PATH"
+    timeout -k 1s "$limit" "$suite/lib/ld-linux-x86-64.so.2" --inhibit-cache --inhibit-rpath "" \
+    --library-path "$suite/lib" --preload "$tmp/mpsse.so" \
+    "$suite/libexec/openFPGALoader" -c ft2232 --ftdi-channel 0 \
+    --usb-serial-num 2023081413 --freq 1000000 -v "$@" &
+    runner=$!
+    # The inner timeout runs in its own process group. Forward IDE cancellation.
+    trap 'kill -TERM "$runner" 2>/dev/null || true; wait "$runner" || true; exit 143' TERM INT HUP
+    rc=0
+    wait "$runner" || rc=$?
+    trap - TERM INT HUP
+    if (( rc != 0 )); then
+        if [[ -s $OFL_TRACE_PATH ]]; then
+            echo "[Flash] MPSSE trace around last WREN pattern or final transfers:" >&2
+            cat "$OFL_TRACE_PATH" >&2
+        fi
+        usb_status
+        if [[ $rc == 124 || $rc == 137 ]]; then
+            echo "[JTAG] Timeout ($limit). Check the last FTDI transfer above." >&2
+        fi
+        return "$rc"
+    fi
+}
+
+if [[ ${1:-} == --check-reopen ]]; then
+    for attempt in 1 2 3; do
+        echo "[JTAG] Detection $attempt/3" >&2
+        run_loader 5s --detect
+        usb_status
+    done
+    exit 0
+fi
+if [[ ${1:-} == --detect-flash ]]; then
+    export OFL_FLASH_1MHZ=1
+    echo "[JTAG] Flash ID probe only. FPGA SRAM may be cleared." >&2
+    run_loader 20s --detect -f
+    exit 0
+fi
+verify_fs=""
+if [[ ${1:-} == --verified-flash ]]; then
+    [[ $# == 2 && -f $2 ]] || { echo "Expected a single .fs file" >&2; exit 2; }
+    export OFL_FLASH_PACE=1
+    verify_fs=$2
+    python3 "$here/fs_to_bin.py" "$verify_fs" -o "$tmp/expected.bin"
+    if [[ ${OFL_TUNED:-0} == 1 ]]; then
+        export OFL_IMAGE_BYTES=$(stat -c %s "$tmp/expected.bin")
+    fi
+    set -- -f "$verify_fs"
+fi
+upload_limit=${OFL_UPLOAD_TIMEOUT:-30s}
+target=SRAM
+if [[ ${1:-} == -f || ${1:-} == --write-flash ]]; then
+    export OFL_FLASH_1MHZ=1
+    upload_limit=${OFL_UPLOAD_TIMEOUT:-180s}
+    target=Flash
+elif [[ ${1:-} == --svf-upload ]]; then
+    if [[ $# -lt 2 ]]; then
+        echo "Usage: $0 --svf-upload FILE.svf" >&2
+        exit 2
+    fi
+    svf=$2
+    if [[ ! -f $svf ]]; then
+        echo "SVF file not found: $svf" >&2
+        exit 2
+    fi
+    # The official GAO-bridge SVF contains the flash protocol prelude and data.
+    # Use the same low-clock/MPSSE workaround as the native Flash path.
+    export OFL_FLASH_1MHZ=1
+    export OFL_FAST_BULK=1
+    upload_limit=${OFL_UPLOAD_TIMEOUT:-600s}
+    target="official SVF"
+    shift
+    set -- -m "$@"
+elif [[ ${1:-} == --dump-flash ]]; then
+    # Flash readback uses the same MPSSE clock and purge workaround as writing.
+    export OFL_FLASH_1MHZ=1
+    upload_limit=30s
+    target="Flash readback"
+fi
+if [[ $# == 0 || $1 == --detect || $1 == -m || $target == Flash ]]; then
+    echo "[JTAG] Detecting FPGA (5s limit, OFL_READ_DR=${OFL_READ_DR:-0})" >&2
+    run_loader 5s --detect || {
+        rc=$?
+        echo "[JTAG] Detection failed. No bitstream sent." >&2
+        if [[ $rc == 124 || $rc == 137 ]]; then
+            echo "[probe] Checking interface A via PyUSB (no programming)" >&2
+            timeout -k 2s 15s /usr/bin/python -I -u "$here/probe.py" --init >&2 || \
+                echo "[probe] Diagnostics incomplete (exit $?)." >&2
+        fi
+        exit "$rc"
+    }
+    if [[ $# == 0 || $1 == --detect ]]; then exit 0; fi
+    echo "[JTAG] Starting $target upload ($upload_limit limit)" >&2
+fi
+started=$SECONDS
+run_loader "$upload_limit" "$@"
+
+if [[ -n $verify_fs ]]; then
+    unset OFL_IMAGE_BYTES
+    # Use the tested readback gap even for experimental turbo programming.
+    if [[ ${OFL_FLASH_FAST:-} == turbo ]]; then export OFL_FLASH_FAST=1; fi
+    echo "[Flash] Programming took $((SECONDS - started)) s" >&2
+    started=$SECONDS
+    size=$(stat -c %s "$tmp/expected.bin")
+    echo "[Flash] Reading back $size bytes from address zero" >&2
+    run_loader 180s --dump-flash --file-size "$size" --file-type bin "$tmp/readback.bin"
+    echo "[Flash] Readback took $((SECONDS - started)) s" >&2
+    if ! cmp "$tmp/expected.bin" "$tmp/readback.bin"; then
+        failed=$(mktemp -d /tmp/logicpi-mismatch.XXXXXXXX)
+        mv "$tmp/expected.bin" "$tmp/readback.bin" "$failed/"
+        echo "[Flash] Verification failed. Saved both files in $failed" >&2
+        exit 1
+    fi
+    echo "[Flash] Verified all $size bytes. Power-cycle to test boot." >&2
+fi

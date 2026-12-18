@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""LogicPi FPGA-G1 project generator and shared Apio programmer."""
+import argparse
+import configparser
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+
+VERSION = "2.0.1"
+ROOT = Path(__file__).resolve().parent
+TEMPLATE = ("LOGICPI.md", "boards.jsonc", "blinky.v", "blinky.cst", "blinky_tb.v", "apio_testing.vh")
+TOOLS = ("tools/ofl-compat", "tools/fs_to_bin.py", "tools/mpsse.c", "tools/probe.py")
+CONFIG = """[apio]
+; 不指定 -e 时临时下载到 SRAM。固化请显式选择 -e flash。
+default-env = sram
+
+[common]
+; board 必须与 boards.jsonc 中的板卡键名一致。
+board = logicpi-fpga-g1
+; 这里填写 Verilog 顶层 module 名，下面两项填写文件名。
+top-module = blinky
+default-testbench = blinky_tb.v
+constraint-file = blinky.cst
+
+; 由 Apio 填入 ${BIN_FILE}。保留引号，确保路径中的空格不拆分参数。
+; logicpi 需要在终端或 IDE 的 PATH 中。
+[env:sram]
+programmer-cmd = logicpi program sram "${BIN_FILE}"
+
+; 从地址 0 覆盖启动镜像。使用快速写入，按 100 微秒间隔读回并完整校验。
+[env:flash]
+programmer-cmd = logicpi program flash "${BIN_FILE}"
+
+; 写入不稳定时改用此环境，写入和读回都保留 100 微秒拆包等待。
+[env:flash-tuned]
+programmer-cmd = logicpi program flash-tuned "${BIN_FILE}"
+"""
+
+
+UART = ("uart_tx.v", "uart_demo_top.v", "uart_tb.v", "uart.cst", "uart.sdc", "uart.gprj", "uart_demo_top.rao")
+
+
+def editor(project, environments=("sram",), uart=False):
+    folder = project / ".vscode"
+    folder.mkdir()
+    settings = {
+        "files.associations": {"*.rao": "xml", "*.gprj": "xml", "*.hdlip.json": "json"},
+        "files.exclude": {"**/obj_dir": True},
+        "hdlHoverZh.gao.clocksMHz": {"sys_clk": 50},
+        "hdlHoverZh.gao.autoVaporView": True,
+        "hdlHoverZh.gao.uartBaud": 115200 if uart else 0,
+        "workbench.editorAssociations": {"*.vcd": "vaporview.waveformViewer"}
+    }
+    tasks = []
+    for env in environments:
+        for action, label in [("build", "构建"), ("test", "仿真测试"), ("upload", "临时下载到 SRAM")]:
+            args = [action, "-e", env]
+            if action == "test":
+                args.append("--default")
+            task = {"label": f"LogicPi · {env} · {label}", "type": "process",
+                    "command": "apio", "args": args, "problemMatcher": [],
+                    "options": {"cwd": "${workspaceFolder}"}}
+            if action != "upload":
+                task["group"] = {"kind": action, "isDefault": env == environments[0]}
+            tasks.append(task)
+    for name, data in [("settings", settings), ("tasks", {"version": "2.0.0", "tasks": tasks})]:
+        (folder / (name + ".json")).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def vscode(project):
+    config = configparser.ConfigParser(interpolation=None)
+    with (project / "apio.ini").open() as stream:
+        config.read_file(stream)
+    if config.get("common", "board", fallback="") != "logicpi-fpga-g1":
+        sys.exit("仅支持 [common] 指定 logicpi-fpga-g1 的工程")
+    environments = [section[4:] for section in config.sections()
+                    if section.startswith("env:") and config.get(section, "programmer-cmd", fallback="")
+                    == 'logicpi program sram "${BIN_FILE}"']
+    if not environments:
+        sys.exit("未找到使用 LogicPi 标准 SRAM 命令的环境")
+    default = config.get("apio", "default-env", fallback="")
+    environments.sort(key=lambda env: env != default)
+    if os.path.lexists(project / ".vscode"):
+        sys.exit("已有 .vscode，未覆盖")
+    editor(project, environments, config.get("common", "top-module", fallback="") == "uart_demo_top")
+    print("已生成 VS Code 任务，环境为 " + ", ".join(environments))
+
+
+def structured(project, kind):
+    for folder in ("rtl", "sim", "constraints", "ip"):
+        (project / folder).mkdir()
+    (project / "ip/.gitkeep").touch()
+    uart = kind == "uart"
+    top = "uart_demo_top" if uart else "blinky"
+    config = CONFIG.replace("blinky_tb.v", f"sim/{kind}_tb.v").replace("blinky.cst",
+        f"constraints/{kind}.cst\nnextpnr-extra-options = --freq 50 --sdc constraints/{kind}.sdc")
+    config = config.replace("top-module = blinky", "top-module = " + top)
+    (project / "apio.ini").write_text(config)
+    (project / f"constraints/{kind}.sdc").write_text("create_clock -name sys_clk -period 20.000 [get_ports {sys_clk}]\n")
+    if uart:
+        (project / "debug").mkdir()
+        for name in UART:
+            folder = {"uart_tb.v": "sim", "uart.cst": "constraints", "uart.sdc": "debug"}.get(
+                name, "rtl" if name.endswith(".v") else "")
+            shutil.copy2(ROOT / "uart" / name, project / folder / name)
+    else:
+        for name, folder in [("blinky.v", "rtl"), ("blinky.cst", "constraints"), ("apio_testing.vh", "sim")]:
+            shutil.copy2(ROOT / name, project / folder / name)
+        tb = (ROOT / "blinky_tb.v").read_text().replace('"apio_testing.vh"', '"sim/apio_testing.vh"')
+        (project / "sim/blinky_tb.v").write_text(tb)
+    editor(project, uart=uart)
+    guide = f"""# LogicPi FPGA-G1 · {top}
+
+系统时钟 T7，50 MHz。源码在 rtl，仿真在 sim，管脚与时序在 constraints，IP 放入 ip。
+在项目根目录执行以下命令，或在 VS Code 运行对应的 LogicPi 任务。
+
+- `apio test --default` 运行测试台
+- `apio build` 构建普通位流
+- `apio upload -e sram` 临时下载，掉电失效
+
+板卡和烧录说明见 LOGICPI.md，文中的旧版平铺路径以当前 apio.ini 为准。
+"""
+    if uart:
+        guide += """
+每秒发送 0x5C，115200 8N1。F10 低电平复位，F12 发送。
+使用 HDL 中文悬停的官方 GAO 调试构建，选择 uart.gprj，再临时下载调试位流并采集。
+探针见 uart_demo_top.rao，采样深度 8192。debug/uart.sdc 包含 JTAG 时钟约束。
+Apio 普通下载会替换调试位流。VaporView 中查看 uart_tx_decode。
+"""
+    (project / "README.md").write_text(guide)
+    (project / ".gitignore").write_text("_build/\n.build/\nobj_dir/\nimpl/\ngao-*/\n*.vcd\n*.gprj.user\n")
+
+
+def install(prefix):
+    base = prefix.expanduser().resolve()
+    bundle = base / "share/logicpi"
+    cmd = base / "bin/logicpi"
+    target = bundle / "logicpi"
+    if os.path.lexists(cmd) and not (cmd.is_symlink() and cmd.readlink() == target):
+        sys.exit(f"已有其他命令，未覆盖 {cmd}")
+    if bundle.is_symlink() or (bundle.exists() and not (bundle / ".logicpi-install").is_file()):
+        sys.exit(f"已有其他目录，未覆盖 {bundle}")
+    cmd.parent.mkdir(parents=True, exist_ok=True)
+    bundle.mkdir(parents=True, exist_ok=True)
+    (bundle / ".logicpi-install").touch()
+    with tempfile.TemporaryDirectory(dir=bundle) as tmp:
+        for name in (*TEMPLATE, *TOOLS, *("uart/" + name for name in UART), "logicpi"):
+            dest = bundle / name
+            dest.parent.mkdir(exist_ok=True)
+            staged = Path(tmp) / dest.name
+            shutil.copy2(ROOT / name, staged)
+            staged.replace(dest)
+    if not cmd.is_symlink():
+        cmd.symlink_to(target)
+    print(f"已安装 {cmd}")
+    if str(cmd.parent) not in os.get_exec_path():
+        print(f"请将 {cmd.parent} 加入 PATH")
+
+
+def new_project(path, kind):
+    dest = path.expanduser().absolute()
+    if os.path.lexists(dest):
+        sys.exit(f"目标已存在，未覆盖 {dest}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        project = Path(tmp) / "project"
+        project.mkdir()
+        if kind == "legacy":
+            for name in TEMPLATE:
+                shutil.copy2(ROOT / name, project / name)
+            (project / "apio.ini").write_text(CONFIG)
+            (project / ".gitignore").write_text("_build/\n.build/\n*.vcd\n")
+        else:
+            for name in ("LOGICPI.md", "boards.jsonc"):
+                shutil.copy2(ROOT / name, project / name)
+            structured(project, kind)
+        project.rename(dest)
+    print(f"已创建 {dest}\n进入项目后运行 apio test 或 apio build。默认上传到 SRAM，写入 Flash 用 apio upload -e flash。")
+
+
+def program(mode, bitstream):
+    if not bitstream.is_file() or bitstream.suffix != ".fs":
+        sys.exit(f"需要有效的 .fs 文件 {bitstream}")
+    flash = mode != "sram"
+    env = os.environ.copy()
+    for key in ("OFL_FAST_BULK", "OFL_FLASH_FAST", "OFL_TUNED", "OFL_READ_DR"):
+        env.pop(key, None)
+    if flash:
+        env.update(OFL_TUNED="1", OFL_FLASH_FAST="turbo" if mode == "flash" else "1")
+    os.execvpe("timeout", ["timeout", "-k", "5s", "375s" if flash else "45s",
+               str(ROOT / "tools/ofl-compat"), "--verified-flash" if flash else "-m",
+               str(bitstream.resolve())], env)
+
+
+def sync_docs(path):
+    """Only annotate unmodified configurations from the original template."""
+    dest = path.expanduser().resolve()
+    if not (dest / "apio.ini").is_file():
+        sys.exit(f"未找到项目 {dest}")
+    for name in ("apio.ini", "boards.jsonc", "blinky.cst", "LOGICPI.md"):
+        target = dest / name
+        text = CONFIG if name == "apio.ini" else (ROOT / name).read_text()
+        if target.is_symlink() or (not target.exists() and name != "LOGICPI.md"):
+            print(f"跳过链接或缺失的配置 {name}")
+            continue
+        if target.exists():
+            old = target.read_text()
+            if old == text:
+                continue
+            if name == "LOGICPI.md":
+                print(f"保留已有指南 {name}")
+                continue
+            def settings(data):
+                return [line for line in data.splitlines()
+                        if line.strip() and not line.lstrip().startswith((";", "//"))]
+            if settings(old) != settings(text):
+                print(f"保留已修改的配置 {name}")
+                continue
+            comments = [line for line in old.splitlines()
+                        if line.lstrip().startswith((";", "//"))]
+            legacy = {"// System clock input. Clock frequency is configured separately.",
+                      "// Seven-segment display: seller seg[n] -> top-level seven_seg[n]."}
+            if any(line not in text.splitlines() and line not in legacy for line in comments):
+                print(f"保留自定义注释 {name}")
+                continue
+        target.write_text(text)
+        print(f"已同步 {target}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-v", "--version", action="version", version=f"%(prog)s {VERSION}", help="显示版本号并退出")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("install", help="安装或更新用户工具").add_argument("--prefix", type=Path, default=Path.home()/".local")
+    new = sub.add_parser("new", help="创建 LogicPi G1 工程")
+    new.add_argument("path", type=Path)
+    new.add_argument("-t", "--template", choices=("blinky", "uart", "legacy"), default="blinky",
+                     help="默认数码管，uart 带 GAO，legacy 使用旧平铺布局")
+    sub.add_parser("sync-docs", help="补充旧模板的注释与指南").add_argument("path", type=Path)
+    sub.add_parser("vscode", help="为已有 LogicPi 工程新增 .vscode，保留已有目录").add_argument(
+        "path", nargs="?", type=Path, default=Path.cwd())
+    upload = sub.add_parser("program", help="供 Apio 调用的烧录接口")
+    upload.add_argument("mode", choices=["sram", "flash", "flash-tuned"])
+    upload.add_argument("bitstream", type=Path)
+    args = parser.parse_args()
+    if args.command == "install":
+        install(args.prefix)
+    elif args.command == "sync-docs":
+        sync_docs(args.path)
+    elif args.command == "vscode":
+        vscode(args.path.expanduser())
+    elif args.command == "new":
+        new_project(args.path, args.template)
+    else:
+        program(args.mode, args.bitstream)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, configparser.Error) as error:
+        sys.exit(f"logicpi: {error}")

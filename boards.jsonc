@@ -1,0 +1,17 @@
+{
+  // 板卡标识供 apio.ini 引用。description 只用于显示。
+  "logicpi-fpga-g1": {
+    "description": "LogicPi FPGA-G1 (GW2A-LV18PG256C8/I7)",
+    // 引用 Apio 标准器件定义，决定综合、布局布线及打包参数。
+    "fpga-id": "gw2a-lv18pg256c8-i7",
+    // 烧录器标识。实际上传命令由 apio.ini 的 programmer-cmd 指定。
+    "programmer": {
+      "id": "openfpgaloader"
+    },
+    // 下载器 USB 标识，用于检测设备。序列号另在 tools/ofl-compat 中指定。
+    "usb": {
+      "vid": "0403",
+      "pid": "6010"
+    }
+  }
+}
